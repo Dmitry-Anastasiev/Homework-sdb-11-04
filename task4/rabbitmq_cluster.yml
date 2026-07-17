@@ -1,0 +1,74 @@
+---
+- name: Deploy RabbitMQ cluster in Docker containers
+  hosts: localhost
+  connection: local
+  gather_facts: yes
+  vars:
+    rabbitmq_nodes_count: 3
+    rabbitmq_erlang_cookie: "12345"
+    rabbitmq_image: "rabbitmq:3.10.7-management"
+    rabbitmq_network: "rabbitmq-net"
+    container_prefix: "rmq"
+
+  tasks:
+    - name: Docker service is running
+      service:
+        name: docker
+        state: started
+        enabled: yes
+
+    - name: Create Docker network for RabbitMQ cluster
+      docker_network:
+        name: "{{ rabbitmq_network }}"
+        driver: bridge
+        state: present
+
+    - name: Start RabbitMQ containers
+      docker_container:
+        name: "{{ container_prefix }}{{ item }}"
+        image: "{{ rabbitmq_image }}"
+        networks:
+          - name: "{{ rabbitmq_network }}"
+        hostname: "{{ container_prefix }}{{ item }}"
+        env:
+          RABBITMQ_ERLANG_COOKIE: "{{ rabbitmq_erlang_cookie }}"
+          RABBITMQ_NODENAME: "rabbit@{{ container_prefix }}{{ item }}"
+          RABBITMQ_DEFAULT_USER: "test"
+          RABBITMQ_DEFAULT_PASS: "test"
+        ports:
+          - "{{ 5672 + item - 1 }}:5672"
+          - "{{ 15672 + item - 1 }}:15672"
+        volumes:
+          - "rabbitmq-data:/var/lib/rabbitmq"
+        state: started
+        restart_policy: unless-stopped
+      loop: "{{ range(1, rabbitmq_nodes_count + 1) | list }}"
+      register: containers
+
+    - name: Wait for first node
+      pause:
+        seconds: 15
+      when: rabbitmq_nodes_count > 1
+
+    - name: Join nodes to the cluster
+      command: >
+        docker exec {{ container_prefix }}{{ item }}
+        sh -c "rabbitmqctl stop_app &&
+               rabbitmqctl join_cluster rabbit@{{ container_prefix }}1 &&
+               rabbitmqctl start_app"
+      loop: "{{ range(2, rabbitmq_nodes_count + 1) | list }}"
+      when: rabbitmq_nodes_count > 1
+      register: cluster_join
+      until: cluster_join is success
+      retries: 3
+      delay: 5
+
+#    - name: Display cluster status
+#      command: docker exec {{ container_prefix }}1 rabbitmqctl cluster_status
+#      register: cluster_status
+#      when: rabbitmq_nodes_count > 0
+
+#    - name: Show cluster status output
+#      debug:
+#        var: cluster_status.stdout_lines
+#      when: rabbitmq_nodes_count > 0
